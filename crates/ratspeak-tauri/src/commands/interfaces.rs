@@ -570,7 +570,7 @@ fn enabled_public_tcp_server_count(ifaces: &Value) -> usize {
 fn auto_transport_base_enabled_for_interfaces(ifaces: &Value, network_type: &str) -> bool {
     transport_auto_network_allows(network_type)
         && has_enabled_non_lora_transport_interface(ifaces)
-        && !has_enabled_lora_interface(ifaces)
+        && !has_enabled_radio_interface(ifaces)
 }
 
 fn transport_auto_network_allows(network_type: &str) -> bool {
@@ -595,8 +595,10 @@ fn interface_group_has_enabled(ifaces: &Value, key: &str) -> bool {
         })
 }
 
-fn has_enabled_lora_interface(ifaces: &Value) -> bool {
+// A LoRa interface or a KISS modem: a slow radio channel (KM11).
+fn has_enabled_radio_interface(ifaces: &Value) -> bool {
     interface_group_has_enabled(ifaces, "rnode")
+        || interface_group_has_enabled(ifaces, "kiss_modem")
 }
 
 fn has_enabled_non_lora_transport_interface(ifaces: &Value) -> bool {
@@ -2709,6 +2711,13 @@ enum EditableInterfaceConfig {
         port: u16,
         ifac: InterfaceIfacSettings,
     },
+    /// Started from its written section, which holds its KISS framing,
+    /// bitrate and IFAC (KM6).
+    KissModem {
+        name: String,
+        host: String,
+        port: u16,
+    },
     TcpServer {
         name: String,
         listen_ip: String,
@@ -2771,6 +2780,7 @@ impl EditableInterfaceConfig {
         match self {
             Self::RNode { name, .. }
             | Self::TcpClient { name, .. }
+            | Self::KissModem { name, .. }
             | Self::TcpServer { name, .. }
             | Self::BackboneClient { name, .. }
             | Self::BackboneServer { name, .. } => name,
@@ -3462,6 +3472,7 @@ fn interface_group_candidates(iface_type: &str) -> Option<&'static [&'static str
         "tcp_server" => Some(&["tcp_server"]),
         "backbone_client" => Some(&["backbone_client"]),
         "backbone_server" => Some(&["backbone_server"]),
+        "kiss_modem" => Some(&["kiss_modem"]),
         "tcp" => Some(&["tcp_client", "backbone_client"]),
         "host" => Some(&["tcp_server", "backbone_server"]),
         _ => None,
@@ -3481,6 +3492,7 @@ fn find_config_interface_with_group(
         "tcp_server",
         "backbone_client",
         "backbone_server",
+        "kiss_modem",
     ];
     let groups = match iface_type {
         Some(iface_type) => interface_group_candidates(iface_type)?,
@@ -3573,6 +3585,14 @@ fn tcp_client_config_from_entry(entry: &Value) -> Option<EditableInterfaceConfig
     })
 }
 
+fn kiss_modem_config_from_entry(entry: &Value) -> Option<EditableInterfaceConfig> {
+    Some(EditableInterfaceConfig::KissModem {
+        name: cfg_str(entry, "name")?,
+        host: cfg_str(entry, "target_host")?,
+        port: cfg_u16(entry, "target_port")?,
+    })
+}
+
 fn tcp_server_config_from_entry(entry: &Value) -> Option<EditableInterfaceConfig> {
     Some(EditableInterfaceConfig::TcpServer {
         name: cfg_str(entry, "name")?,
@@ -3632,7 +3652,10 @@ impl ResumableInterfaceConfig {
 fn editable_interface_class(config: &EditableInterfaceConfig) -> InterfaceClass {
     match config {
         EditableInterfaceConfig::RNode { .. } => InterfaceClass::RNode,
-        EditableInterfaceConfig::TcpClient { .. } => InterfaceClass::TcpClient,
+        // Activity keeps the TCP client labels for a KISS modem (KM3).
+        EditableInterfaceConfig::TcpClient { .. } | EditableInterfaceConfig::KissModem { .. } => {
+            InterfaceClass::TcpClient
+        }
         EditableInterfaceConfig::TcpServer { .. } => InterfaceClass::TcpServer,
         EditableInterfaceConfig::BackboneClient { .. } => InterfaceClass::BackboneClient,
         EditableInterfaceConfig::BackboneServer { .. } => InterfaceClass::BackboneServer,
@@ -3659,6 +3682,7 @@ fn resumable_spawn_transition(class: InterfaceClass, runtime_started: bool) -> I
 fn editable_interface_tcp_endpoint(config: &EditableInterfaceConfig) -> Option<(&str, u16)> {
     match config {
         EditableInterfaceConfig::TcpClient { host, port, .. }
+        | EditableInterfaceConfig::KissModem { host, port, .. }
         | EditableInterfaceConfig::BackboneClient { host, port, .. } => Some((host, *port)),
         EditableInterfaceConfig::TcpServer {
             listen_ip,
@@ -3973,6 +3997,7 @@ fn resumable_config_from_entry(group: &str, entry: &Value) -> Option<ResumableIn
         "rnode" => rnode_config_from_entry(entry).map(ResumableInterfaceConfig::Editable),
         "auto" => auto_runtime_config_from_entry(entry).map(ResumableInterfaceConfig::Auto),
         "tcp_client" => tcp_client_config_from_entry(entry).map(ResumableInterfaceConfig::Editable),
+        "kiss_modem" => kiss_modem_config_from_entry(entry).map(ResumableInterfaceConfig::Editable),
         "tcp_server" => tcp_server_config_from_entry(entry).map(ResumableInterfaceConfig::Editable),
         "backbone_client" => {
             backbone_client_config_from_entry(entry).map(ResumableInterfaceConfig::Editable)
@@ -3982,6 +4007,24 @@ fn resumable_config_from_entry(group: &str, entry: &Value) -> Option<ResumableIn
         }
         _ => None,
     }
+}
+
+/// The id transport gives the running interface `name`; `None` when the
+/// network does not answer or runs no such interface.
+async fn running_interface_id(
+    handle: &rns_runtime::reticulum::ReticulumHandle,
+    name: &str,
+) -> Option<u64> {
+    let response = handle
+        .query_transport(rns_transport::messages::TransportQuery::GetInterfaceStats)
+        .await;
+    if let Some(rns_transport::messages::TransportQueryResponse::InterfaceStats(stats)) = response {
+        return stats
+            .into_iter()
+            .find(|stat| stat.name == name)
+            .map(|stat| stat.id);
+    }
+    None
 }
 
 fn runtime_handle(state: &AppState) -> Option<rns_runtime::reticulum::ReticulumHandle> {
@@ -5069,6 +5112,18 @@ async fn spawn_editable_interface(
                 format!("TCP client connecting (#{id})"),
                 id,
             ))
+        }
+        EditableInterfaceConfig::KissModem { name, .. } => {
+            // The runtime TCP client spawn takes no KISS framing or bitrate;
+            // attaching the written section reads both (KM6).
+            if !matches!(handle.attach_interface(name).await, Ok(Some(true))) {
+                return Err("Reticulum did not start the KISS modem".to_string());
+            }
+            Ok(InterfaceSpawnOutcome {
+                status: "KISS modem connecting".to_string(),
+                runtime_started: true,
+                interface_id: running_interface_id(&handle, name).await,
+            })
         }
         EditableInterfaceConfig::TcpServer {
             name,
@@ -8676,6 +8731,320 @@ pub async fn remove_tcp_connection(
     Ok(json!({ "queued": true }))
 }
 
+/// What `add_kiss_modem` takes: a TCP connection to an external KISS TNC,
+/// such as modem73 or Direwolf (KM1, KM4).
+#[derive(Deserialize)]
+pub struct KissModemCommandArgs {
+    /// The interface name; empty becomes `KISS modem <host>:<port>`.
+    #[serde(default)]
+    pub name: String,
+    /// The host whose KISS TCP port the modem serves.
+    pub host: String,
+    /// The modem's KISS TCP port, 1 to 65535.
+    pub port: i64,
+    /// The radio link's bitrate in bits per second, 5 to 62,499.
+    pub bitrate: i64,
+    /// The optional IFAC network name and passphrase, as for a TCP connection.
+    #[serde(flatten)]
+    pub(crate) ifac: InterfaceIfacCommandFields,
+}
+
+/// What `update_kiss_modem` takes: the KISS modem to edit and its new settings.
+#[derive(Deserialize)]
+pub struct UpdateKissModemCommandArgs {
+    /// The KISS modem's name before the edit.
+    pub old_name: String,
+    /// Its settings after the edit.
+    #[serde(flatten)]
+    pub modem: KissModemCommandArgs,
+}
+
+/// A KISS modem's fields, held to the bounds its section takes (KM4).
+struct KissModemFields {
+    name: String,
+    host: String,
+    port: u16,
+    bitrate: u32,
+}
+
+impl KissModemFields {
+    fn config_args<'a>(
+        &'a self,
+        ifac: &'a InterfaceIfacSettings,
+    ) -> crate::rns_config::KissModemArgs<'a> {
+        crate::rns_config::KissModemArgs {
+            name: &self.name,
+            host: &self.host,
+            port: self.port,
+            bitrate: self.bitrate,
+            ifac: ifac.config_args(),
+        }
+    }
+
+    fn runtime(&self) -> EditableInterfaceConfig {
+        EditableInterfaceConfig::KissModem {
+            name: self.name.clone(),
+            host: self.host.clone(),
+            port: self.port,
+        }
+    }
+}
+
+fn kiss_modem_field_message(field: crate::rns_config::KissModemField) -> &'static str {
+    use crate::rns_config::KissModemField;
+    match field {
+        KissModemField::Name => "Use a name without [, ], = or #.",
+        KissModemField::Host => "Enter the modem's address, like 127.0.0.1.",
+        KissModemField::Port => "Use a port from 1 to 65535.",
+        KissModemField::Bitrate => "Use a bitrate from 5 to 62499 bps.",
+        KissModemField::Ifac => "Check the network name and passphrase.",
+    }
+}
+
+fn kiss_modem_fields(args: &KissModemCommandArgs) -> AppResult<KissModemFields> {
+    use crate::rns_config::{KissModemArgs, KissModemField, kiss_modem_field_error};
+    let refused = |field| AppError::bad_request(kiss_modem_field_message(field));
+    let port = u16::try_from(args.port).map_err(|_| refused(KissModemField::Port))?;
+    let bitrate = u32::try_from(args.bitrate).map_err(|_| refused(KissModemField::Bitrate))?;
+    let host = args.host.trim().to_string();
+    let check = |name: &str| {
+        let args = KissModemArgs {
+            name,
+            host: &host,
+            port,
+            bitrate,
+            ifac: Default::default(),
+        };
+        kiss_modem_field_error(&args).map_or(Ok(()), |field| Err(refused(field)))
+    };
+    // Host, port and bitrate first: a bad host never reads as a bad default name.
+    check("KISS modem")?;
+    let mut name = sanitize_text(&args.name, 64);
+    if name.is_empty() {
+        name = format!("KISS modem {host}:{port}");
+    }
+    check(&name)?;
+    Ok(KissModemFields {
+        name,
+        host,
+        port,
+        bitrate,
+    })
+}
+
+fn kiss_modem_written(outcome: crate::rns_config::KissModemWrite) -> AppResult<()> {
+    use crate::rns_config::KissModemWrite;
+    match outcome {
+        KissModemWrite::Written => Ok(()),
+        KissModemWrite::NameTaken => Err(AppError::conflict(
+            "Another interface already has this name",
+        )),
+        KissModemWrite::Invalid(field) => {
+            Err(AppError::bad_request(kiss_modem_field_message(field)))
+        }
+        KissModemWrite::Failed => Err(AppError::internal("Config write error")),
+    }
+}
+
+/// Adds a KISS modem: writes its section, then starts it on the running
+/// network (KM6). Refuses a taken name or a field out of bounds (KM4).
+#[tauri::command]
+pub async fn add_kiss_modem(
+    state: State<'_, Arc<AppState>>,
+    args: KissModemCommandArgs,
+) -> AppResult<Value> {
+    ratspeak_runtime::network_ownership::require_local_interfaces(&state)
+        .map_err(AppError::bad_request)?;
+    let state_arc: Arc<AppState> = Arc::clone(&state);
+    let activity_fence = state_arc.activity_request_fence();
+    let fields = kiss_modem_fields(&args)?;
+    let ifac = ifac_settings_from_args(&args.ifac, None)?;
+    let config_dir = active_rns_config_dir(&state_arc);
+    with_rns_config_lock(&state_arc, || {
+        kiss_modem_written(crate::rns_config::add_kiss_modem(
+            &config_dir,
+            fields.config_args(&ifac),
+        ))
+    })?;
+    emit_hub_interfaces(
+        &state_arc,
+        crate::rns_config::get_all_interfaces(&config_dir),
+    );
+    tokio::spawn(start_added_kiss_modem(
+        Arc::clone(&state_arc),
+        activity_fence,
+        config_dir,
+        fields.runtime(),
+    ));
+    Ok(json!({ "queued": true, "iface_name": fields.name }))
+}
+
+/// Starts a KISS modem just added, as `add_tcp_connection` starts a connection.
+async fn start_added_kiss_modem(
+    state: Arc<AppState>,
+    activity_fence: ActivityRequestFence,
+    config_dir: PathBuf,
+    runtime: EditableInterfaceConfig,
+) {
+    let _ownership = state.auto_interface_lock.lock().await;
+    if state.is_current_activity_origin_fence(activity_fence)
+        && ratspeak_runtime::network_ownership::local_interfaces_allowed(&state)
+    {
+        teardown_live_interface_by_name(&state, runtime.name(), None, None).await;
+        let endpoint = editable_interface_tcp_endpoint(&runtime);
+        match spawn_editable_interface(&state, activity_fence, &runtime, None).await {
+            Ok(outcome) => {
+                emit_op_status_broadcast(
+                    &state,
+                    "add_kiss_modem",
+                    "hub",
+                    &outcome.status,
+                    true,
+                    None,
+                );
+                if outcome.runtime_started {
+                    record_interface_activity(
+                        &state,
+                        activity_fence,
+                        InterfaceClass::TcpClient,
+                        InterfaceTransition::Connecting,
+                        endpoint,
+                    );
+                }
+            }
+            Err(error) => {
+                emit_op_status_broadcast(
+                    &state,
+                    "add_kiss_modem",
+                    "hub",
+                    "Config saved, start failed",
+                    true,
+                    Some(&error),
+                );
+                record_interface_activity(
+                    &state,
+                    activity_fence,
+                    InterfaceClass::TcpClient,
+                    InterfaceTransition::Failed {
+                        reason: InterfaceFailureReason::Runtime,
+                        rollback: None,
+                    },
+                    endpoint,
+                );
+            }
+        }
+        emit_hub_interfaces(&state, crate::rns_config::get_all_interfaces(&config_dir));
+    }
+}
+
+/// Edits a KISS modem: rewrites the keys its section owns and keeps the rest,
+/// then restarts it; a restart that fails restores the previous section (KM6).
+#[tauri::command]
+pub async fn update_kiss_modem(
+    state: State<'_, Arc<AppState>>,
+    args: UpdateKissModemCommandArgs,
+) -> AppResult<Value> {
+    ratspeak_runtime::network_ownership::require_local_interfaces(&state)
+        .map_err(AppError::bad_request)?;
+    let state_arc: Arc<AppState> = Arc::clone(&state);
+    let activity_fence = state_arc.activity_request_fence();
+    let old_name = sanitize_text(&args.old_name, 64);
+    let fields = kiss_modem_fields(&args.modem)?;
+    let config_dir = active_rns_config_dir(&state_arc);
+    let (old_runtime, old_config_content) = with_rns_config_lock(&state_arc, || {
+        let old_entry = find_config_interface(&config_dir, "kiss_modem", &old_name)
+            .ok_or_else(|| AppError::bad_request("Interface not found"))?;
+        let old_runtime = kiss_modem_config_from_entry(&old_entry)
+            .ok_or_else(|| AppError::bad_request("Invalid KISS modem config"))?;
+        let old_ifac = ifac_settings_from_entry(&old_entry);
+        let ifac = ifac_settings_from_args(&args.modem.ifac, Some(&old_ifac))?;
+        let old_config_content = crate::rns_config::read_config(&config_dir).unwrap_or_default();
+        kiss_modem_written(crate::rns_config::update_kiss_modem(
+            &config_dir,
+            &old_name,
+            fields.config_args(&ifac),
+        ))?;
+        Ok::<_, AppError>((old_runtime, old_config_content))
+    })?;
+    emit_hub_interfaces(
+        &state_arc,
+        crate::rns_config::get_all_interfaces(&config_dir),
+    );
+    tokio::spawn(finish_interface_replace(
+        Arc::clone(&state_arc),
+        activity_fence,
+        config_dir,
+        "update_kiss_modem",
+        old_config_content,
+        old_runtime,
+        fields.runtime(),
+    ));
+    Ok(json!({ "queued": true, "iface_name": fields.name }))
+}
+
+/// Removes a KISS modem's section and stops it (KM6); refuses a name that is
+/// no KISS modem.
+#[tauri::command]
+pub async fn remove_kiss_modem(state: State<'_, Arc<AppState>>, name: String) -> AppResult<Value> {
+    ratspeak_runtime::network_ownership::require_local_interfaces(&state)
+        .map_err(AppError::bad_request)?;
+    let state_arc: Arc<AppState> = Arc::clone(&state);
+    let activity_fence = state_arc.activity_request_fence();
+    let name = sanitize_text(&name, 64);
+    let config_dir = active_rns_config_dir(&state_arc);
+    with_rns_config_lock(&state_arc, || {
+        find_config_interface(&config_dir, "kiss_modem", &name)
+            .ok_or_else(|| AppError::bad_request("Interface not found"))?;
+        match crate::rns_config::remove_interface_checked(&config_dir, &name) {
+            crate::rns_config::RemoveInterfaceOutcome::Removed => Ok(()),
+            _ => Err(AppError::internal("Config write error")),
+        }
+    })?;
+    forget_interface_lifecycle(&state_arc, [&name]);
+    emit_hub_interfaces(
+        &state_arc,
+        crate::rns_config::get_all_interfaces(&config_dir),
+    );
+    tokio::spawn(stop_removed_kiss_modem(
+        Arc::clone(&state_arc),
+        activity_fence,
+        config_dir,
+        name,
+    ));
+    Ok(json!({ "queued": true }))
+}
+
+/// Stops a removed KISS modem, as `remove_tcp_connection` stops a connection.
+async fn stop_removed_kiss_modem(
+    state: Arc<AppState>,
+    activity_fence: ActivityRequestFence,
+    config_dir: PathBuf,
+    name: String,
+) {
+    let _ownership = state.auto_interface_lock.lock().await;
+    if state.is_current_activity_origin_fence(activity_fence)
+        && ratspeak_runtime::network_ownership::local_interfaces_allowed(&state)
+    {
+        teardown_live_interface_by_name(&state, &name, None, None).await;
+        emit_op_status_broadcast(
+            &state,
+            "remove_kiss_modem",
+            "hub",
+            "KISS modem removed.",
+            true,
+            None,
+        );
+        record_interface_activity(
+            &state,
+            activity_fence,
+            InterfaceClass::TcpClient,
+            InterfaceTransition::Removed,
+            None,
+        );
+        emit_hub_interfaces(&state, crate::rns_config::get_all_interfaces(&config_dir));
+    }
+}
+
 #[derive(Deserialize)]
 pub struct TcpServerArgs {
     #[serde(default = "default_tcp_server_name")]
@@ -10103,6 +10472,50 @@ mod backbone_args_tests {
             &ifaces_without_non_lora,
             "wifi"
         ));
+    }
+
+    // KM11: a KISS modem is a slow radio channel, as LoRa is.
+    #[test]
+    fn an_enabled_kiss_modem_keeps_live_auto_transport_off_like_lora() {
+        let ifaces = |modem_enabled: bool| {
+            serde_json::json!({
+                "auto": [{ "name": "LAN", "type": "AutoInterface", "enabled": true }],
+                "kiss_modem": [
+                    { "name": "Modem", "type": "TCPClientInterface", "enabled": modem_enabled }
+                ]
+            })
+        };
+
+        assert!(!auto_transport_enabled_for_interfaces(
+            &ifaces(true),
+            "wifi"
+        ));
+        assert!(auto_transport_enabled_for_interfaces(
+            &ifaces(false),
+            "wifi"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_stopped_network_runs_no_interface_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("rns");
+        assert!(crate::rns_config::write_config(
+            &config_dir,
+            "[reticulum]\nshare_instance = No\n\n[interfaces]\n"
+        ));
+        let network = ratspeak_runtime::rns::RnsManager::init_with_policy(
+            config_dir.to_str().unwrap(),
+            None,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            rns_runtime::shared_instance::InstancePolicy::Standalone,
+        )
+        .await
+        .unwrap();
+
+        network.handle.shutdown_and_wait().await;
+
+        assert_eq!(running_interface_id(&network.handle, "Modem").await, None);
     }
 
     #[test]

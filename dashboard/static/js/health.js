@@ -201,7 +201,7 @@ function isLoraInterfaceType(ifaceType) {
     return ifaceType === 'rnode';
 }
 function isEditableInterfaceType(ifaceType) {
-    return isLoraInterfaceType(ifaceType) || isTcpInterfaceType(ifaceType);
+    return isLoraInterfaceType(ifaceType) || isTcpInterfaceType(ifaceType) || ifaceType === 'kiss_modem';
 }
 function isInterfaceConfigEnabled(iface) {
     if (!iface || typeof iface !== 'object') return true;
@@ -211,7 +211,8 @@ function isInterfaceConfigEnabled(iface) {
     return !/^(false|no|0|off)$/i.test(String(enabled).trim());
 }
 function interfaceSectionForConfigType(ifaceType) {
-    if (ifaceType === 'rnode') return 'lora';
+    // A KISS modem reaches a radio, so it sorts with the radios (KM3).
+    if (ifaceType === 'rnode' || ifaceType === 'kiss_modem') return 'lora';
     if (ifaceType === 'tcp_client' || ifaceType === 'backbone_client') return 'tcp';
     if (ifaceType === 'tcp_server' || ifaceType === 'backbone_server') return 'host';
     if (ifaceType === 'auto') return 'local';
@@ -539,11 +540,23 @@ function isUserFacingInterface(iface) {
     return true;
 }
 
+// Whether a live interface row is a saved KISS modem.
+function isConfiguredKissModem(liveName) {
+    var records = _cachedConfigByName || {};
+    return Object.keys(records).some(function(name) {
+        var record = records[name];
+        if (!record || record.ifaceType !== 'kiss_modem') return false;
+        return liveName === name || (typeof _statsNameMatchesConfig === 'function' && _statsNameMatchesConfig(liveName || '', name));
+    });
+}
+
 function classifyInterface(iface) {
     var typeName = iface.type || '';
     var role = iface.role || 'normal';
     if (role === 'shared_instance_peer' || role === 'shared_server' || role === 'local_client') return null;
     if (isJoinedInterfaceName(iface.name)) return 'tcp';
+    // A KISS modem is a TCP client to a radio modem: it sorts with the radios (KM3).
+    if (isConfiguredKissModem(iface.name)) return 'lora';
     // RNode is always LoRa, regardless of transport (BLE, USB serial).
     // The Bluetooth section is reserved for Bluetooth Peer peering only.
     if (typeName.indexOf('RNode') >= 0) return 'lora';
@@ -663,6 +676,7 @@ function emptyInterfaceConfigPayload() {
         tcp_server: [],
         backbone_client: [],
         backbone_server: [],
+        kiss_modem: [],
         mobile_hardware: {},
     };
 }
@@ -794,6 +808,7 @@ function _interfaceConfigByName(ifaces) {
     (ifaces.backbone_client || []).forEach(function(i) { byName[i.name] = { iface: i, ifaceType: 'backbone_client' }; });
     (ifaces.backbone_server || []).forEach(function(i) { byName[i.name] = { iface: i, ifaceType: 'backbone_server' }; });
     (ifaces.auto || []).forEach(function(i) { byName[i.name] = { iface: i, ifaceType: 'auto' }; });
+    (ifaces.kiss_modem || []).forEach(function(i) { byName[i.name] = { iface: i, ifaceType: 'kiss_modem' }; });
     return byName;
 }
 

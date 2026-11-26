@@ -16,13 +16,14 @@ pub const PAUSED_ALL_SETTING: &str = "paused_all_interfaces";
 pub const INTERFACES_OFF_SETTING: &str = "interfaces_off";
 
 /// The Reticulum config groups an interface can be in.
-pub const CONFIG_GROUPS: [&str; 6] = [
+pub const CONFIG_GROUPS: [&str; 7] = [
     "rnode",
     "auto",
     "tcp_client",
     "tcp_server",
     "backbone_client",
     "backbone_server",
+    "kiss_modem",
 ];
 
 type Names = BTreeMap<String, BTreeSet<String>>;
@@ -314,6 +315,16 @@ mod tests {
             names(&["Home", "Local Network", "Radio"])
         );
         lifecycle
+    }
+
+    #[test]
+    fn pause_all_holds_a_kiss_modem_like_any_configured_interface() {
+        // Pause all switches each interface off in the config, then holds its name.
+        let ifaces = json!({ "kiss_modem": [{ "name": "Modem", "enabled": false }] });
+        assert_eq!(config_enabled(&ifaces, "Modem"), Some(false));
+        let mut lifecycle = InterfaceLifecycle::default();
+        lifecycle.record_pause_all(ME, names(&["Modem"]), None);
+        assert_eq!(lifecycle.paused_names(ME, &ifaces), names(&["Modem"]));
     }
 
     #[test]

@@ -325,8 +325,9 @@
         var n = act.length, up = act.filter(function(c) { return c.status === 'up'; });
         var status = !n ? (NV.setupFor === kind ? onLine('On') : 'Off') : allPaused(act) ? pausedLine()
             : kind === 'lora' ? onCount(up.length, 'radio', 'radios') : onCount(sum(up, 'clients'), 'client', 'clients');
-        // A second radio (USB beside Bluetooth, say) is added from the card that lists the first.
-        var foot = kind === 'lora' && lst.length ? link('Add another radio', 'add-radio') : '';
+        // A second radio (USB beside Bluetooth, say) is added from the card that lists the first;
+        // a KISS modem, from the Radio card whether or not it lists one (KM3).
+        var foot = kind === 'lora' ? (lst.length ? link('Add another radio', 'add-radio') : '') + link('Add KISS modem', 'add-kiss') : '';
         return way(kind, { title: title, on: n > 0, status: status, ctl: sw({ act: 'dev-' + kind, on: n > 0 || NV.setupFor === kind, label: title }), body: crows(lst, M), foot: foot });
     }
     function ways(M) {
@@ -388,6 +389,7 @@
         if (c.kind === 'tcp') return c.pub && c.pub.group === 'official' ? 'Ratspeak server' : (i.target_host || '');
         if (c.kind === 'ble') return 'Nearby by Bluetooth';
         if (c.kind === 'local') return 'This Wi-Fi or wired network';
+        if (c.ifaceType === 'kiss_modem') return typeof kissModemSummary === 'function' ? kissModemSummary(i, ' · ') : '';
         if (c.kind === 'lora') return [radioMhz(i), radioVia(i)].filter(Boolean).join(' · ');
         if (c.kind === 'host') return i.listen_port ? 'Port ' + i.listen_port : '';
         return '';
@@ -410,7 +412,8 @@
     function editable(c) { return !c.joined && (c.kind === 'lora' || c.kind === 'host' || (c.kind === 'tcp' && !c.pub)); }
     function connDetail(c, M) {
         var i = c.iface || {}, f = [];
-        if (c.kind === 'tcp' && i.target_host) f.push(['Address', '<span class="ui-hash" data-hash-off>' + esc(i.target_host + ':' + (i.target_port || '')) + '</span>']);
+        if ((c.kind === 'tcp' || c.ifaceType === 'kiss_modem') && i.target_host) f.push(['Address', '<span class="ui-hash" data-hash-off>' + esc(i.target_host + ':' + (i.target_port || '')) + '</span>']);
+        if (c.ifaceType === 'kiss_modem' && i.bitrate) f.push(['Bitrate', esc(i.bitrate + ' bps')]);
         if (c.kind === 'ble') f.push(['Turns off', M.ble.expiresAt ? 'In ' + bleLeft(M).replace(' left', '') : 'Never']);
         if (c.kind === 'ble' && c.since) f.push(['Connected for', dur(Date.now() - c.since)]);
         if (c.kind === 'local' && i.group_id) f.push(['Network', esc(i.group_id === 'reticulum' ? 'Default' : i.group_id)]);
@@ -1258,6 +1261,7 @@
             case 'map-toggle': setMapCollapsed(!NV.mapCollapsed); return;
             case 'way-fold': foldWay(id); return;
             case 'add-radio': if (typeof openRnodeModal === 'function') openRnodeModal('ble'); return;
+            case 'add-kiss': if (typeof openKissModemModal === 'function') openKissModemModal(); return;
             case 'pause-all': pauseAll(); return;
             case 'resume-all': resumeAll(); return;
             case 'join': {

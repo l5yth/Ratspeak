@@ -166,6 +166,7 @@ RS.listen('transport_mode_updated', function(data) {
 function loadHubInterfaces() {
     var sections = [
         'modal-lora-list',
+        'modal-kiss-modem-list',
         'modal-auto-list',
         'modal-tcp-client-list',
         'modal-tcp-server-list',
@@ -181,6 +182,7 @@ function loadHubInterfaces() {
         window._hubInterfacesData = ifaces || null;
         if (ifaces && ifaces.transport) applyModalTransportModePayload(ifaces.transport);
         renderModalInterfaceSection('modal-lora-list', ifaces.rnode || [], 'rnode');
+        renderModalInterfaceSection('modal-kiss-modem-list', ifaces.kiss_modem || [], 'kiss_modem');
         renderModalInterfaceSection('modal-auto-list', ifaces.auto || [], 'auto');
         renderModalInterfaceSection('modal-tcp-client-list', ifaces.tcp_client || [], 'tcp_client');
         renderModalInterfaceSection('modal-tcp-server-list', ifaces.tcp_server || [], 'tcp_server');
@@ -218,7 +220,7 @@ function getInterfaceLiveStatus(ifaceName) {
 
 function _configuredInterfacePaused(ifaceName) {
     var data = window._hubInterfacesData || null;
-    var groups = ['rnode', 'auto', 'tcp_client', 'tcp_server', 'backbone_client', 'backbone_server'];
+    var groups = ['rnode', 'auto', 'tcp_client', 'tcp_server', 'backbone_client', 'backbone_server', 'kiss_modem'];
     for (var g = 0; g < groups.length; g++) {
         var entries = (data && data[groups[g]]) || [];
         for (var i = 0; i < entries.length; i++) {
@@ -264,6 +266,7 @@ function renderModalInterfaceSection(containerId, interfaces, ifaceType) {
             'tcp_server': 'No servers configured.',
             'backbone_client': 'No Backbone connections configured.',
             'backbone_server': 'No Backbone servers configured.',
+            'kiss_modem': 'No KISS modems configured.',
         };
         container.innerHTML = '<span class="inline-hint">' + (emptyMsg[ifaceType] || 'None.') + '</span>';
         return;
@@ -306,7 +309,17 @@ function getIfaceDetailText(iface, ifaceType) {
     if (ifaceType === 'backbone_server') {
         return 'Listening on :' + (iface.listen_port || '?');
     }
+    if (ifaceType === 'kiss_modem') {
+        return kissModemSummary(iface, ' | ');
+    }
     return '';
+}
+
+// A KISS modem in one line: where its KISS port is and the radio's bitrate.
+function kissModemSummary(iface, separator) {
+    iface = iface || {};
+    var where = (iface.target_host || '?') + ':' + (iface.target_port || '?');
+    return iface.bitrate ? where + separator + iface.bitrate + ' bps' : where;
 }
 
 function removeHubInterface(ifaceType, ifaceName) {
@@ -314,6 +327,7 @@ function removeHubInterface(ifaceType, ifaceName) {
         'rnode': 'remove_lora_interface',
         'auto': 'disable_auto_interface',
         'tcp_client': 'remove_tcp_connection',
+        'kiss_modem': 'remove_kiss_modem',
         'tcp_server': 'remove_tcp_server',
         'backbone_client': 'remove_backbone_connection',
         'backbone_server': 'remove_backbone_server',
@@ -2456,6 +2470,100 @@ function submitConnection() {
     RS.invoke(command, { args: _ifacApplyArgs('connect', args) }).catch(_handleConnectInvokeError);
 }
 
+// ------------------------------------------------------------------ KISS modem
+// A TCP connection to a software modem's KISS port (modem73, Direwolf). The modem does the
+// modulation; the bitrate tells Reticulum how slow the radio link is (KM4).
+var KISS_MODEM_DEFAULTS = { host: '127.0.0.1', port: 8001, bitrate: 1200 };
+var KISS_MODEM_BITRATE_MIN = 5;
+var KISS_MODEM_BITRATE_MAX = 62499;
+var _kissModemDialog = null;
+var _kissModemEditContext = null;
+var _kissModemSaving = false;
+
+function openKissModemModal(editContext) {
+    if (_kissModemDialog && _kissModemDialog.isOpen()) _kissModemDialog.close();
+    _kissModemEditContext = _normaliseHostEditContext(editContext, 'kiss_modem');
+    _kissModemSaving = false;
+    var iface = _kissModemEditContext ? _kissModemEditContext.iface : null;
+    var isEdit = !!_kissModemEditContext;
+    var ifac = _ifaceHasIfac(iface);
+    var dlg = _kissModemDialog = RS.kit.dialog({
+        title: isEdit ? 'Edit KISS modem' : 'Add KISS modem',
+        size: 'md',
+        className: 'netdlg netdlg-kiss',
+        body: '<p>Connect to a radio modem’s KISS port, such as modem73 or Direwolf.</p>' +
+            _netdlgTextField('kiss-host', 'Address', { value: iface ? _ifaceString(iface, 'target_host', '') : KISS_MODEM_DEFAULTS.host, placeholder: KISS_MODEM_DEFAULTS.host, mode: 'url', max: 256 }) +
+            _netdlgTextField('kiss-port', 'Port', { value: iface ? _ifaceString(iface, 'target_port', '') : String(KISS_MODEM_DEFAULTS.port), placeholder: String(KISS_MODEM_DEFAULTS.port), mode: 'numeric', max: 5 }) +
+            _netdlgTextField('kiss-bitrate', 'Bitrate', { value: iface ? _ifaceString(iface, 'bitrate', String(KISS_MODEM_DEFAULTS.bitrate)) : String(KISS_MODEM_DEFAULTS.bitrate), mode: 'numeric', max: 5, unit: 'bps', help: 'The modem mode’s speed, from 5 to 62499.' }) +
+            _netdlgTextField('kiss-name', 'Name', { value: iface ? _ifaceString(iface, 'name', '') : '', placeholder: 'Shown in Connectivity', max: 32, help: 'Optional.' }) +
+            '<div class="ui-group">' +
+                _netdlgSwitch('kiss-ifac', 'Network name and passphrase', 'Use the ones your radio group shares.', ifac) +
+                _ifacFieldsHtml('kiss', iface, ifac, 'From your radio group') +
+            '</div>' + _netdlgNoticeSlot(),
+        foot: _netdlgFoot(isEdit ? 'Save' : 'Add'),
+        onClose: function() {
+            if (_kissModemDialog !== dlg) return;
+            _kissModemDialog = null;
+            _kissModemEditContext = null;
+            _kissModemSaving = false;
+        }
+    });
+    dlg.dialog.addEventListener('click', function(e) {
+        var el = e.target.closest('[data-netdlg="submit"]');
+        if (el && !el.disabled) submitKissModem();
+    });
+    dlg.dialog.addEventListener('change', function(e) {
+        if (e.target.id === 'kiss-ifac') _ifacSyncFields('kiss');
+    });
+    dlg.dialog.addEventListener('input', function(e) {
+        if (e.target.classList.contains('is-invalid')) _netdlgSetError(e.target.id, '');
+    });
+    dlg.dialog.addEventListener('keydown', function(e) {
+        if (e.key !== 'Enter' || e.shiftKey || e.target.tagName !== 'INPUT' || e.target.type === 'checkbox') return;
+        e.preventDefault();
+        submitKissModem();
+    });
+}
+
+// Checks the fields as the backend does (KM4), then adds or saves; the row shows the link.
+function submitKissModem() {
+    var dlg = _kissModemDialog;
+    if (!dlg || !dlg.isOpen() || _kissModemSaving) return;
+    _netdlgClearErrors(dlg);
+    var host = _netdlgValue('kiss-host');
+    if (!host || /[\s\/\\#]/.test(host)) {
+        _netdlgFieldError('kiss-host', 'Enter the modem’s address, like 127.0.0.1.');
+        return;
+    }
+    var port = _netdlgPort('kiss-port', KISS_MODEM_DEFAULTS.port);
+    if (port === null) {
+        _netdlgFieldError('kiss-port', 'Use a port from 1 to 65535.');
+        return;
+    }
+    var bitrateText = _netdlgValue('kiss-bitrate');
+    var bitrate = /^\d+$/.test(bitrateText) ? Number(bitrateText) : NaN;
+    if (!(bitrate >= KISS_MODEM_BITRATE_MIN && bitrate <= KISS_MODEM_BITRATE_MAX)) {
+        _netdlgFieldError('kiss-bitrate', 'Use a bitrate from 5 to 62499 bps.');
+        return;
+    }
+    if (!_ifacGuardEmpty('kiss')) return;
+    var edit = _kissModemEditContext;
+    var args = _ifacApplyArgs('kiss', { name: _netdlgValue('kiss-name'), host: host, port: port, bitrate: bitrate });
+    if (edit) args.old_name = edit.oldName;
+    var primary = _netdlgPrimary(dlg);
+    _kissModemSaving = true;
+    _netdlgBusy(primary, edit ? 'Saving…' : 'Adding…');
+    RS.invoke(edit ? 'update_kiss_modem' : 'add_kiss_modem', { args: args }).then(function() {
+        _kissModemSaving = false;
+        if (_kissModemDialog === dlg) dlg.close();
+        if (typeof refreshConfigInterfaces === 'function') refreshConfigInterfaces();
+    }).catch(function(err) {
+        _kissModemSaving = false;
+        _netdlgBusy(primary, null);
+        _netdlgNotice(dlg, (err && err.message) || 'Could not save the KISS modem');
+    });
+}
+
 // ------------------------------------------------------------------ Host setup
 // Standard (TCP) or Backbone (desktop only) in one dialog, with the Private networks discovery switches.
 var _hostEditContext = null;
@@ -2755,6 +2863,8 @@ function openInterfaceEditModal(ifaceType, ifaceName, iface) {
         openHostModal(context);
     } else if (ifaceType === 'backbone_server') {
         openBackboneHostModal(context);
+    } else if (ifaceType === 'kiss_modem') {
+        openKissModemModal(context);
     }
 }
 

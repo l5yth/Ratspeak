@@ -1101,8 +1101,10 @@ fn startup_interface_group_has_enabled(ifaces: &Value, key: &str) -> bool {
         })
 }
 
-fn startup_has_enabled_lora_interface(ifaces: &Value) -> bool {
+// A LoRa interface or a KISS modem: a slow radio channel (KM11).
+fn startup_has_enabled_radio_interface(ifaces: &Value) -> bool {
     startup_interface_group_has_enabled(ifaces, "rnode")
+        || startup_interface_group_has_enabled(ifaces, "kiss_modem")
 }
 
 fn startup_has_enabled_non_lora_transport_interface(ifaces: &Value) -> bool {
@@ -1197,7 +1199,7 @@ pub fn projected_enabled_public_tcp_server_ids(
 fn startup_auto_transport_enabled_for_interfaces(ifaces: &Value, network_type: &str) -> bool {
     startup_transport_auto_network_allows(network_type)
         && startup_has_enabled_non_lora_transport_interface(ifaces)
-        && !startup_has_enabled_lora_interface(ifaces)
+        && !startup_has_enabled_radio_interface(ifaces)
         && projected_enabled_public_tcp_server_ids(ifaces, None, None).len() <= 1
 }
 
@@ -11067,6 +11069,42 @@ mod transport_startup_tests {
 
         assert!(rns_config::transport_mode_enabled(&config_dir));
         std::fs::remove_dir_all(root).ok();
+    }
+
+    // KM11: a KISS modem is a slow radio channel, as LoRa is.
+    #[test]
+    fn an_enabled_kiss_modem_keeps_auto_transport_off_like_lora() {
+        let local = "[[Local Network]]\ntype = AutoInterface\nenabled = true\n";
+        let modem = |enabled: &str| {
+            format!(
+                "[[Modem]]\ntype = TCPClientInterface\nkiss_framing = yes\n\
+                 target_host = 127.0.0.1\ntarget_port = 8001\nbitrate = 1200\nenabled = {enabled}\n"
+            )
+        };
+        for (interfaces, transport) in [
+            (format!("{local}{}", modem("true")), false),
+            (format!("{local}{}", modem("false")), true),
+            (modem("true"), false),
+        ] {
+            let root = temp_root("kiss-modem");
+            let state = state_for_root(root.clone());
+            let config_dir = state.config.rns_config_dir.clone();
+            rns_config::write_config(
+                &config_dir,
+                &format!("[reticulum]\nenable_transport = False\n\n[interfaces]\n{interfaces}"),
+            );
+            db::set_setting(&state.db, "transport_mode", "auto");
+            db::set_setting(&state.db, "transport_network_type", "wifi");
+
+            reconcile_persisted_transport_mode_for_startup(&state, &config_dir);
+
+            assert_eq!(
+                rns_config::transport_mode_enabled(&config_dir),
+                transport,
+                "{interfaces}"
+            );
+            std::fs::remove_dir_all(root).ok();
+        }
     }
 
     #[test]

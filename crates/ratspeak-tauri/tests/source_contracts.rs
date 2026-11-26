@@ -5458,15 +5458,18 @@ fn public_servers_are_curated_and_joined_from_the_network_screen() {
 fn ifac_is_available_ungated_on_client_and_server_sheets() {
     let root = repo_root();
     let modals_js = read_source(root.join("dashboard/static/js/modals.js")).expect("modals js");
-    // One switch, "Network name and passphrase", on Add your own server and Host setup alike;
-    // only the size override is developer-only.
+    // One switch, "Network name and passphrase", on Add your own server, Host setup and Add
+    // KISS modem alike; only the size override is developer-only.
     assert_eq!(
         modals_js.matches("'Network name and passphrase'").count(),
-        2
+        3
     );
     assert!(
         modals_js.contains("_ifacFieldsHtml('connect', iface, ifac, 'From the server’s operator')")
     );
+    assert!(modals_js.contains("_ifacFieldsHtml('kiss', iface, ifac, 'From your radio group')"));
+    assert!(modals_js.contains("if (!_ifacGuardEmpty('kiss')) return;"));
+    assert!(modals_js.contains("var args = _ifacApplyArgs('kiss', {"));
     assert!(modals_js.contains(
         "_ifacFieldsHtml('host', iface, _hostForm.ifac, 'Devices enter this to connect', true)"
     ));
@@ -9713,6 +9716,9 @@ fn network_ownership_gates_real_commands_and_keeps_credentials_native() {
         "add_tcp_connection",
         "update_tcp_connection",
         "remove_tcp_connection",
+        "add_kiss_modem",
+        "update_kiss_modem",
+        "remove_kiss_modem",
         "add_tcp_server",
         "update_tcp_server",
         "remove_tcp_server",

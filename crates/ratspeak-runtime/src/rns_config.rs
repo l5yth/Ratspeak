@@ -759,7 +759,7 @@ pub fn get_all_interfaces(config_dir: &Path) -> Value {
     use rns_runtime::config::ifac::{IfacConfigError, parse_ifac_size};
     use rns_runtime::config::{Config, ConfigValue};
     let mut result = json!({ "rnode": [], "auto": [], "tcp_client": [], "tcp_server": [],
-        "backbone_client": [], "backbone_server": [] });
+        "backbone_client": [], "backbone_server": [], "kiss_modem": [] });
     let Some(content) = read_config(config_dir) else {
         return result;
     };
@@ -777,6 +777,7 @@ pub fn get_all_interfaces(config_dir: &Path) -> Value {
         let group = match kind {
             "RNodeInterface" => "rnode",
             "AutoInterface" => "auto",
+            "TCPClientInterface" if is_kiss_modem_section(section) => "kiss_modem",
             "TCPClientInterface" => "tcp_client",
             "TCPServerInterface" => "tcp_server",
             "BackboneInterface" if section.has("target_host") => "backbone_client",
@@ -1831,6 +1832,7 @@ const RNODE_OWNED_KEYS: &[&str] = &[
     "usb_serial_number",
 ];
 const TCP_CLIENT_OWNED_KEYS: &[&str] = &["target_host", "target_port"];
+const KISS_MODEM_OWNED_KEYS: &[&str] = &["target_host", "target_port", "kiss_framing", "bitrate"];
 const TCP_SERVER_OWNED_KEYS: &[&str] = &["listen_ip", "listen_port"];
 const BACKBONE_CLIENT_OWNED_KEYS: &[&str] = &[
     "target_host",
@@ -2014,6 +2016,30 @@ fn tcp_client_block(
     block
 }
 
+fn kiss_modem_block(args: KissModemArgs<'_>) -> Zeroizing<String> {
+    let KissModemArgs {
+        name,
+        host,
+        port,
+        bitrate,
+        ifac,
+    } = args;
+    let mut block = Zeroizing::new(format!(
+        "\n  [[{name}]]\n    type = TCPClientInterface\n    kiss_framing = yes\n    target_host = {host}\n    target_port = {port}\n    bitrate = {bitrate}\n    enabled = true\n"
+    ));
+    append_ifac_fields(&mut block, ifac);
+    block
+}
+
+/// A `TCPClientInterface` section whose `kiss_framing` Reticulum reads as true.
+fn is_kiss_modem_section(section: &rns_runtime::config::ConfigSection) -> bool {
+    section
+        .get("type")
+        .or_else(|| section.get("interface_type"))
+        == Some("TCPClientInterface")
+        && section.get_bool("kiss_framing") == Some(true)
+}
+
 fn append_host_discovery_fields(block: &mut Zeroizing<String>, discovery: HostDiscoveryArgs<'_>) {
     if discovery.discoverable {
         block.push_str("    discoverable = yes\n");
@@ -2179,6 +2205,155 @@ pub fn add_tcp_client_with_ifac(
     }
     let block = tcp_client_block(name, host, port, ifac);
     upsert_interface_block(config_dir, &[name], &block)
+}
+
+/// Lowest `bitrate` a KISS modem takes: rsReticulum's `MINIMUM_BITRATE`.
+/// Below it Reticulum ignores the key and assumes a TCP link's 10 Mbps.
+pub const KISS_MODEM_MIN_BITRATE: u32 = 5;
+
+/// Highest `bitrate` a KISS modem takes. Below 62,500 bps packets keep the
+/// 500-byte base MTU and Links never negotiate a larger one.
+pub const KISS_MODEM_MAX_BITRATE: u32 = 62_499;
+
+/// A KISS modem: a TCP connection to an external KISS TNC (modem73,
+/// Direwolf), written as a Python `TCPClientInterface` with `kiss_framing`.
+#[derive(Clone, Copy, Debug)]
+pub struct KissModemArgs<'a> {
+    /// The section's name, which is the interface's name.
+    pub name: &'a str,
+    /// The host whose KISS TCP port the modem serves.
+    pub host: &'a str,
+    /// The modem's KISS TCP port.
+    pub port: u16,
+    /// The radio link's bitrate in bits per second, from
+    /// [`KISS_MODEM_MIN_BITRATE`] to [`KISS_MODEM_MAX_BITRATE`].
+    pub bitrate: u32,
+    /// The optional IFAC network name and passphrase, written as for a TCP client.
+    pub ifac: InterfaceIfacArgs<'a>,
+}
+
+/// The first KISS modem field that cannot be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KissModemField {
+    /// Empty, or holds a character a section name cannot carry.
+    Name,
+    /// Empty, longer than 256 characters, or holds whitespace, `/`, `\` or `#`.
+    Host,
+    /// Zero.
+    Port,
+    /// Outside [`KISS_MODEM_MIN_BITRATE`] to [`KISS_MODEM_MAX_BITRATE`].
+    Bitrate,
+    /// An IFAC value the config file cannot carry, or a size outside 1 to 64 bytes.
+    Ifac,
+}
+
+/// What writing a KISS modem section did; only `Written` changed the config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KissModemWrite {
+    /// The section is written.
+    Written,
+    /// Another interface section has the name.
+    NameTaken,
+    /// A field cannot be written.
+    Invalid(KissModemField),
+    /// The config does not parse, the section to edit is no KISS modem, or the write failed.
+    Failed,
+}
+
+/// The first field of `args` outside the bounds a KISS modem section takes.
+pub fn kiss_modem_field_error(args: &KissModemArgs<'_>) -> Option<KissModemField> {
+    let host_chars = args.host.chars().count();
+    if !safe_interface_name(args.name) {
+        Some(KissModemField::Name)
+    } else if !(1..=256).contains(&host_chars)
+        || !safe_config_scalar(args.host)
+        || args
+            .host
+            .chars()
+            .any(|c| c.is_whitespace() || c == '/' || c == '\\')
+    {
+        Some(KissModemField::Host)
+    } else if args.port == 0 {
+        Some(KissModemField::Port)
+    } else if !(KISS_MODEM_MIN_BITRATE..=KISS_MODEM_MAX_BITRATE).contains(&args.bitrate) {
+        Some(KissModemField::Bitrate)
+    } else if !safe_ifac_args(args.ifac) {
+        Some(KissModemField::Ifac)
+    } else {
+        None
+    }
+}
+
+/// Adds a KISS modem section. Changes nothing when a field is out of bounds,
+/// another interface section has the name, or the config does not parse.
+pub fn add_kiss_modem(config_dir: &Path, args: KissModemArgs<'_>) -> KissModemWrite {
+    if let Some(field) = kiss_modem_field_error(&args) {
+        return KissModemWrite::Invalid(field);
+    }
+    let previous = read_config(config_dir);
+    let content = previous.as_deref().map_or("", String::as_str);
+    if !content.is_empty() && rns_runtime::config::Config::parse(content).is_err() {
+        return KissModemWrite::Failed;
+    }
+    if interface_block_ranges(content)
+        .iter()
+        .any(|(name, _)| name == args.name)
+    {
+        return KissModemWrite::NameTaken;
+    }
+    let new_content = insert_interface_block(content, &kiss_modem_block(args));
+    match write_config_if_unchanged(
+        config_dir,
+        previous.as_deref().map(String::as_str),
+        &new_content,
+    ) {
+        Ok(()) => KissModemWrite::Written,
+        Err(_) => KissModemWrite::Failed,
+    }
+}
+
+/// Rewrites the KISS modem section `old_name` from `args` and keeps every key
+/// it does not own in place. Changes nothing when a field is out of bounds,
+/// `old_name` is no KISS modem, or a rename takes another section's name.
+pub fn update_kiss_modem(
+    config_dir: &Path,
+    old_name: &str,
+    args: KissModemArgs<'_>,
+) -> KissModemWrite {
+    if let Some(field) = kiss_modem_field_error(&args) {
+        return KissModemWrite::Invalid(field);
+    }
+    let Some(content) = read_config(config_dir) else {
+        return KissModemWrite::Failed;
+    };
+    let Ok(config) = rns_runtime::config::Config::parse(&content) else {
+        return KissModemWrite::Failed;
+    };
+    if !config
+        .subsection("interfaces", old_name)
+        .is_some_and(is_kiss_modem_section)
+    {
+        return KissModemWrite::Failed;
+    }
+    if old_name != args.name
+        && interface_block_ranges(&content)
+            .iter()
+            .any(|(name, _)| name == args.name)
+    {
+        return KissModemWrite::NameTaken;
+    }
+    if replace_interface_block(
+        config_dir,
+        old_name,
+        args.name,
+        &kiss_modem_block(args),
+        &[COMMON_OWNED_KEYS, IFAC_OWNED_KEYS, KISS_MODEM_OWNED_KEYS],
+        true,
+    ) {
+        KissModemWrite::Written
+    } else {
+        KissModemWrite::Failed
+    }
 }
 
 pub fn add_tcp_server(config_dir: &Path, name: &str, listen_port: u16, listen_ip: &str) -> bool {
@@ -5130,5 +5305,552 @@ mod tests {
         assert!(set_network_identity_key(&dir, false).unwrap());
         apply_network_settings(&dir, &trusted).unwrap();
         assert_eq!(sources(&dir), (true, vec![[0xaa; 16]]));
+    }
+
+    fn kiss_modem<'a>(name: &'a str, host: &'a str, port: u16, bitrate: u32) -> KissModemArgs<'a> {
+        KissModemArgs {
+            name,
+            host,
+            port,
+            bitrate,
+            ifac: InterfaceIfacArgs::default(),
+        }
+    }
+
+    /// The section as rsReticulum's reader at the pin synthesizes it.
+    fn synthesized(content: &str, name: &str) -> rns_runtime::interface_factory::InterfaceConfig {
+        let config = rns_runtime::config::Config::parse(content).unwrap();
+        let section = config.subsection("interfaces", name).unwrap();
+        rns_runtime::interface_factory::synthesize_interface(name, section).unwrap()
+    }
+
+    #[test]
+    fn kiss_modem_section_is_what_python_reads_as_a_tcp_kiss_client() {
+        let dir = temp_config_dir();
+        write_base_config(&dir);
+
+        assert_eq!(
+            add_kiss_modem(&dir, kiss_modem("Modem", "127.0.0.1", 8001, 1200)),
+            KissModemWrite::Written
+        );
+
+        let content = read_config(&dir).unwrap();
+        assert!(content.contains(
+            "\n  [[Modem]]\n    type = TCPClientInterface\n    kiss_framing = yes\n    target_host = 127.0.0.1\n    target_port = 8001\n    bitrate = 1200\n    enabled = true\n"
+        ));
+        assert_eq!(count_header(&content, "Keep"), 1);
+        assert!(content.contains("[logging]"));
+        assert!(matches!(
+            synthesized(&content, "Modem"),
+            rns_runtime::interface_factory::InterfaceConfig::TcpClient(client)
+                if client.kiss_framing
+                    && client.target_host == "127.0.0.1"
+                    && client.target_port == 8001
+                    && client.bitrate == 1200
+                    && client.fixed_mtu.is_none()
+        ));
+    }
+
+    #[test]
+    fn kiss_modem_edit_rewrites_only_its_keys_and_keeps_the_rest_in_place() {
+        let dir = temp_config_dir();
+        write_config(
+            &dir,
+            "[interfaces]\n  [[Modem]]\n    type = TCPClientInterface\n    mode = boundary\n    kiss_framing = True\n    target_host = 127.0.0.1\n    target_port = 8001\n    announce_cap = 5\n    bitrate = 1200\n    enabled = no\n    fixed_mtu = 600\n",
+        );
+        let ifac = InterfaceIfacArgs {
+            network_name: Some("hf"),
+            passphrase: Some("secret"),
+            ifac_size: None,
+        };
+
+        assert_eq!(
+            update_kiss_modem(
+                &dir,
+                "Modem",
+                KissModemArgs {
+                    ifac,
+                    ..kiss_modem("HF modem", "radio.local", 8100, 300)
+                },
+            ),
+            KissModemWrite::Written
+        );
+
+        let content = read_config(&dir).unwrap();
+        assert_eq!(count_header(&content, "Modem"), 0);
+        assert_eq!(count_header(&content, "HF modem"), 1);
+        for line in [
+            "    kiss_framing = yes\n",
+            "    target_host = radio.local\n",
+            "    target_port = 8100\n",
+            "    bitrate = 300\n",
+            "    enabled = true\n",
+            "    network_name = hf\n",
+            "    passphrase = secret\n",
+        ] {
+            assert_eq!(content.matches(line).count(), 1, "{line}");
+        }
+        for key in [
+            "kiss_framing",
+            "target_host",
+            "target_port",
+            "bitrate",
+            "enabled",
+        ] {
+            assert_eq!(content.matches(&format!("    {key} =")).count(), 1, "{key}");
+        }
+        assert!(!content.contains("127.0.0.1"));
+        let mode = content.find("    mode = boundary\n").unwrap();
+        let cap = content.find("    announce_cap = 5\n").unwrap();
+        let mtu = content.find("    fixed_mtu = 600\n").unwrap();
+        assert!(mode < cap && cap < mtu);
+        assert!(matches!(
+            synthesized(&content, "HF modem"),
+            rns_runtime::interface_factory::InterfaceConfig::TcpClient(client) if client.bitrate == 300
+        ));
+    }
+
+    #[test]
+    fn sections_with_true_kiss_framing_list_as_kiss_modems() {
+        let dir = temp_config_dir();
+        write_config(
+            &dir,
+            "[interfaces]\n  [[KISS yes]]\n    type = TCPClientInterface\n    target_host = 127.0.0.1\n    target_port = 8001\n    kiss_framing = yes\n  [[KISS True]]\n    type = TCPClientInterface\n    target_host = 127.0.0.1\n    target_port = 8002\n    kiss_framing = True\n  [[KISS on]]\n    interface_type = TCPClientInterface\n    target_host = 127.0.0.1\n    target_port = 8003\n    kiss_framing = on\n  [[TCP no]]\n    type = TCPClientInterface\n    target_host = hub.example\n    target_port = 4242\n    kiss_framing = no\n  [[TCP plain]]\n    type = TCPClientInterface\n    target_host = hub.example\n    target_port = 4243\n  [[Serial TNC]]\n    type = KISSInterface\n    port = /dev/ttyUSB0\n",
+        );
+
+        let all = get_all_interfaces(&dir);
+        let names = |group: &str| {
+            all[group]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("kiss_modem"), ["KISS yes", "KISS True", "KISS on"]);
+        assert_eq!(names("tcp_client"), ["TCP no", "TCP plain"]);
+        // Serial KISS is out of scope (KM1): no group lists it.
+        let listed = all
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter(|entry| entry["name"] == "Serial TNC")
+            .count();
+        assert_eq!(listed, 0);
+        assert_eq!(all["kiss_modem"][0]["target_port"], "8001");
+        assert_eq!(all["kiss_modem"][0]["enabled"], true);
+    }
+
+    #[test]
+    fn a_kiss_modem_never_takes_a_name_another_section_has() {
+        let dir = temp_config_dir();
+        write_base_config(&dir);
+        let base = read_config(&dir).unwrap();
+
+        assert_eq!(
+            add_kiss_modem(&dir, kiss_modem("Keep", "127.0.0.1", 8001, 1200)),
+            KissModemWrite::NameTaken
+        );
+        assert_eq!(read_config(&dir).unwrap(), base);
+        assert_eq!(
+            add_kiss_modem(&dir, kiss_modem("Modem", "127.0.0.1", 8001, 1200)),
+            KissModemWrite::Written
+        );
+        let with_modem = read_config(&dir).unwrap();
+
+        assert_eq!(
+            add_kiss_modem(&dir, kiss_modem("Modem", "127.0.0.1", 8002, 1200)),
+            KissModemWrite::NameTaken
+        );
+        assert_eq!(
+            update_kiss_modem(&dir, "Modem", kiss_modem("Keep", "127.0.0.1", 8001, 1200)),
+            KissModemWrite::NameTaken
+        );
+        // Only a KISS modem is edited as one, and only one that exists.
+        assert_eq!(
+            update_kiss_modem(&dir, "Keep", kiss_modem("Keep", "127.0.0.1", 8001, 1200)),
+            KissModemWrite::Failed
+        );
+        assert_eq!(
+            update_kiss_modem(&dir, "Gone", kiss_modem("Gone", "127.0.0.1", 8001, 1200)),
+            KissModemWrite::Failed
+        );
+        assert_eq!(read_config(&dir).unwrap(), with_modem);
+
+        assert_eq!(
+            update_kiss_modem(&dir, "Modem", kiss_modem("Modem", "127.0.0.1", 8002, 1200)),
+            KissModemWrite::Written
+        );
+        let content = read_config(&dir).unwrap();
+        assert_eq!(count_header(&content, "Modem"), 1);
+        assert_eq!(count_header(&content, "Keep"), 1);
+        assert!(content.contains("target_host = keep.example"));
+    }
+
+    #[test]
+    fn kiss_modem_bitrate_is_held_to_5_through_62499() {
+        assert_eq!(
+            u64::from(KISS_MODEM_MIN_BITRATE),
+            rns_runtime::constants::MINIMUM_BITRATE
+        );
+        // 62,499 keeps the base MTU; one more bit per second would raise it.
+        assert_eq!(
+            rns_interface::traits::optimise_mtu(u64::from(KISS_MODEM_MAX_BITRATE)),
+            None
+        );
+        assert!(
+            rns_interface::traits::optimise_mtu(u64::from(KISS_MODEM_MAX_BITRATE) + 1).is_some()
+        );
+
+        let dir = temp_config_dir();
+        write_base_config(&dir);
+        let base = read_config(&dir).unwrap();
+        for bitrate in [
+            0,
+            KISS_MODEM_MIN_BITRATE - 1,
+            KISS_MODEM_MAX_BITRATE + 1,
+            u32::MAX,
+        ] {
+            assert_eq!(
+                add_kiss_modem(&dir, kiss_modem("Modem", "127.0.0.1", 8001, bitrate)),
+                KissModemWrite::Invalid(KissModemField::Bitrate),
+                "{bitrate}"
+            );
+        }
+        assert_eq!(read_config(&dir).unwrap(), base);
+
+        for (name, bitrate) in [
+            ("Slow", KISS_MODEM_MIN_BITRATE),
+            ("Fast", KISS_MODEM_MAX_BITRATE),
+        ] {
+            assert_eq!(
+                add_kiss_modem(&dir, kiss_modem(name, "127.0.0.1", 8001, bitrate)),
+                KissModemWrite::Written
+            );
+            let content = read_config(&dir).unwrap();
+            assert!(
+                matches!(
+                    synthesized(&content, name),
+                    rns_runtime::interface_factory::InterfaceConfig::TcpClient(client)
+                        if client.bitrate == u64::from(bitrate)
+                ),
+                "{name}"
+            );
+        }
+        let both = read_config(&dir).unwrap();
+        assert_eq!(
+            update_kiss_modem(&dir, "Slow", kiss_modem("Slow", "127.0.0.1", 8001, 4)),
+            KissModemWrite::Invalid(KissModemField::Bitrate)
+        );
+        assert_eq!(read_config(&dir).unwrap(), both);
+    }
+
+    #[test]
+    fn kiss_modem_ifac_uses_the_tcp_client_default_size() {
+        let dir = temp_config_dir();
+        write_base_config(&dir);
+        let ifac = InterfaceIfacArgs {
+            network_name: None,
+            passphrase: Some("secret"),
+            ifac_size: None,
+        };
+
+        assert_eq!(
+            add_kiss_modem(
+                &dir,
+                KissModemArgs {
+                    ifac,
+                    ..kiss_modem("Modem", "127.0.0.1", 8001, 1200)
+                },
+            ),
+            KissModemWrite::Written
+        );
+
+        let content = read_config(&dir).unwrap();
+        assert!(content.contains("    passphrase = secret\n"));
+        assert!(!content.contains("network_name"));
+        assert!(!content.contains("ifac_size"));
+        let config = rns_runtime::config::Config::parse(&content).unwrap();
+        let post_init = rns_runtime::interface_factory::InterfacePostInit::try_from_section(
+            config.subsection("interfaces", "Modem").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            post_init.ifac_passphrase.as_deref().map(String::as_str),
+            Some("secret")
+        );
+        assert_eq!(post_init.ifac_size, None);
+        // The announce cap reads the radio's bitrate, not a TCP link's 10 Mbps.
+        assert_eq!(post_init.bitrate, Some(1200));
+        assert_eq!(
+            rns_runtime::interface_factory::default_ifac_size_for(&synthesized(&content, "Modem")),
+            16
+        );
+        assert!(matches!(
+            synthesized(&content, "Modem"),
+            rns_runtime::interface_factory::InterfaceConfig::TcpClient(client) if client.ifac_size == 16
+        ));
+    }
+
+    #[test]
+    fn a_kiss_modem_write_that_fails_changes_nothing() {
+        // An edit needs a config to edit.
+        let dir = temp_config_dir();
+        assert_eq!(
+            update_kiss_modem(&dir, "Modem", kiss_modem("Modem", "127.0.0.1", 8001, 1200)),
+            KissModemWrite::Failed
+        );
+
+        write_base_config(&dir);
+        assert_eq!(
+            add_kiss_modem(&dir, kiss_modem("Modem", "127.0.0.1", 8001, 1200)),
+            KissModemWrite::Written
+        );
+        let content = read_config(&dir).unwrap();
+        // A backup that cannot be written stops a write before the config changes.
+        let backup = dir.join("config.backup");
+        std::fs::remove_file(&backup).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        assert_eq!(
+            add_kiss_modem(&dir, kiss_modem("Second", "127.0.0.1", 8002, 1200)),
+            KissModemWrite::Failed
+        );
+        assert_eq!(
+            update_kiss_modem(&dir, "Modem", kiss_modem("Modem", "127.0.0.1", 8003, 1200)),
+            KissModemWrite::Failed
+        );
+        assert_eq!(read_config(&dir).unwrap(), content);
+    }
+
+    #[test]
+    fn kiss_modem_fields_are_checked_before_anything_is_written() {
+        let dir = temp_config_dir();
+        write_base_config(&dir);
+        let base = read_config(&dir).unwrap();
+        let long_host = "h".repeat(257);
+        let cases = [
+            (
+                kiss_modem("", "127.0.0.1", 8001, 1200),
+                KissModemField::Name,
+            ),
+            (
+                kiss_modem("[x]", "127.0.0.1", 8001, 1200),
+                KissModemField::Name,
+            ),
+            (kiss_modem("Modem", "", 8001, 1200), KissModemField::Host),
+            (
+                kiss_modem("Modem", "has space", 8001, 1200),
+                KissModemField::Host,
+            ),
+            (kiss_modem("Modem", "a/b", 8001, 1200), KissModemField::Host),
+            (
+                kiss_modem("Modem", "a\\b", 8001, 1200),
+                KissModemField::Host,
+            ),
+            (
+                kiss_modem("Modem", "#host", 8001, 1200),
+                KissModemField::Host,
+            ),
+            (
+                kiss_modem("Modem", &long_host, 8001, 1200),
+                KissModemField::Host,
+            ),
+            (
+                kiss_modem("Modem", "127.0.0.1", 0, 1200),
+                KissModemField::Port,
+            ),
+            (
+                KissModemArgs {
+                    ifac: InterfaceIfacArgs {
+                        network_name: Some("a\nb"),
+                        passphrase: None,
+                        ifac_size: None,
+                    },
+                    ..kiss_modem("Modem", "127.0.0.1", 8001, 1200)
+                },
+                KissModemField::Ifac,
+            ),
+            (
+                KissModemArgs {
+                    ifac: InterfaceIfacArgs {
+                        network_name: Some("hf"),
+                        passphrase: Some("secret"),
+                        ifac_size: Some(65),
+                    },
+                    ..kiss_modem("Modem", "127.0.0.1", 8001, 1200)
+                },
+                KissModemField::Ifac,
+            ),
+        ];
+        for (args, field) in cases {
+            assert_eq!(kiss_modem_field_error(&args), Some(field), "{args:?}");
+            assert_eq!(add_kiss_modem(&dir, args), KissModemWrite::Invalid(field));
+        }
+        assert_eq!(read_config(&dir).unwrap(), base);
+        assert_eq!(
+            kiss_modem_field_error(&kiss_modem("Modem", &"h".repeat(256), 1, 1200)),
+            None
+        );
+
+        // A config that does not parse is never written over.
+        std::fs::write(dir.join("config"), "[interfaces]\n  [[Broken\n").unwrap();
+        assert_eq!(
+            add_kiss_modem(&dir, kiss_modem("Modem", "127.0.0.1", 8001, 1200)),
+            KissModemWrite::Failed
+        );
+        assert_eq!(
+            update_kiss_modem(&dir, "Broken", kiss_modem("Modem", "127.0.0.1", 8001, 1200)),
+            KissModemWrite::Failed
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config")).unwrap(),
+            "[interfaces]\n  [[Broken\n"
+        );
+    }
+
+    /// The first whole KISS frame in `bytes`, from its opening FEND to its closing one.
+    fn whole_kiss_frame(bytes: &[u8]) -> Option<Vec<u8>> {
+        use rns_interface::kiss::FEND;
+        let open = bytes.iter().position(|byte| *byte == FEND)?;
+        let body = open + bytes[open..].iter().position(|byte| *byte != FEND)?;
+        let close = body + bytes[body..].iter().position(|byte| *byte == FEND)?;
+        Some(bytes[body - 1..=close].to_vec())
+    }
+
+    /// A fake KISS TNC on loopback: takes one connection and returns every
+    /// byte it read up to and including the first whole KISS frame.
+    async fn fake_tnc(listener: tokio::net::TcpListener) -> (Vec<u8>, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 2048];
+        loop {
+            if let Some(frame) = whole_kiss_frame(&bytes) {
+                return (bytes, frame);
+            }
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "the modem link closed before a whole frame");
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    async fn interface_online(network: &crate::rns::RnsManager, name: &str) -> bool {
+        matches!(
+            network
+                .handle
+                .query_transport(rns_transport::messages::TransportQuery::GetInterfaceStats)
+                .await,
+            Some(rns_transport::messages::TransportQueryResponse::InterfaceStats(stats))
+                if stats.iter().any(|entry| entry.name == name && entry.online)
+        )
+    }
+
+    /// Once `name` is online, asks for one path and checks that the TNC
+    /// receives the request as a KISS data frame.
+    async fn assert_path_request_reaches_the_tnc_in_kiss(
+        network: &crate::rns::RnsManager,
+        name: &str,
+        tnc: tokio::task::JoinHandle<(Vec<u8>, Vec<u8>)>,
+    ) {
+        use rns_interface::kiss::{CMD_DATA, FEND};
+        let online = async {
+            // Polled at least once, whether or not the link is up already.
+            let mut up = false;
+            while !up {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                up = interface_online(network, name).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(15), online)
+            .await
+            .expect("the modem's link comes up");
+        let probe = [0x42; 16];
+        network.request_path(probe).await;
+        let (bytes, frame) = tokio::time::timeout(std::time::Duration::from_secs(15), tnc)
+            .await
+            .expect("the TNC receives a frame")
+            .unwrap();
+        // KISS from the first byte (HDLC would open with its 0x7E flag): a data
+        // frame, FEND delimited, carrying the path request.
+        assert_eq!(bytes[0], FEND);
+        assert_ne!(bytes[0], rns_interface::hdlc::FLAG);
+        assert_eq!(frame[0], FEND);
+        assert_eq!(frame[1], CMD_DATA);
+        assert_eq!(*frame.last().unwrap(), FEND);
+        assert!(frame.windows(16).any(|window| window == probe));
+    }
+
+    // KM6, KM8: the network starts a configured KISS modem and frames for it in KISS.
+    #[tokio::test]
+    async fn a_configured_kiss_modem_starts_with_the_network_and_speaks_kiss() {
+        let _stamps = crate::announce_stamps::test_policy::unstamped().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tnc = tokio::spawn(fake_tnc(listener));
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("rns");
+        assert!(write_config(
+            &config_dir,
+            "[reticulum]\nshare_instance = No\n\n[interfaces]\n"
+        ));
+        assert_eq!(
+            add_kiss_modem(&config_dir, kiss_modem("Modem", "127.0.0.1", port, 1200)),
+            KissModemWrite::Written
+        );
+
+        let network = crate::rns::RnsManager::init_with_policy(
+            config_dir.to_str().unwrap(),
+            None,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            rns_runtime::shared_instance::InstancePolicy::Standalone,
+        )
+        .await
+        .unwrap();
+
+        assert_path_request_reaches_the_tnc_in_kiss(&network, "Modem", tnc).await;
+        network.handle.shutdown_and_wait().await;
+    }
+
+    // KM6: a section written while the network runs starts without a restart.
+    #[tokio::test]
+    async fn a_written_kiss_modem_attaches_live_without_a_restart() {
+        let _stamps = crate::announce_stamps::test_policy::unstamped().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tnc = tokio::spawn(fake_tnc(listener));
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("rns");
+        assert!(write_config(
+            &config_dir,
+            "[reticulum]\nshare_instance = No\n\n[interfaces]\n"
+        ));
+        let network = crate::rns::RnsManager::init_with_policy(
+            config_dir.to_str().unwrap(),
+            None,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            rns_runtime::shared_instance::InstancePolicy::Standalone,
+        )
+        .await
+        .unwrap();
+        assert!(!interface_online(&network, "Modem").await);
+
+        assert_eq!(
+            add_kiss_modem(&config_dir, kiss_modem("Modem", "127.0.0.1", port, 1200)),
+            KissModemWrite::Written
+        );
+        assert_eq!(
+            network.handle.attach_interface("Modem").await.unwrap(),
+            Some(true)
+        );
+
+        assert_path_request_reaches_the_tnc_in_kiss(&network, "Modem", tnc).await;
+        // A running interface is never attached twice.
+        assert_eq!(
+            network.handle.attach_interface("Modem").await.unwrap(),
+            Some(false)
+        );
+        network.handle.shutdown_and_wait().await;
     }
 }
